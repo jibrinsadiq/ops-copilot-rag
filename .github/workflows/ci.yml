@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: opsrag
+          POSTGRES_PASSWORD: changeme
+          POSTGRES_DB: opsrag
+        ports: [ "5432:5432" ]
+        options: >-
+          --health-cmd="pg_isready -U opsrag" --health-interval=10s
+          --health-timeout=5s --health-retries=5
+      rabbitmq:
+        image: rabbitmq:3-management
+        ports: [ "5672:5672", "15672:15672" ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: Install deps
+        run: |
+          pip install -r infra/requirements-dev.txt
+          pip install -r infra/requirements.txt
+      - name: Init DB
+        env:
+          DATABASE_URL: postgres://opsrag:changeme@localhost:5432/opsrag
+        run: |
+          psql "$DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector;"
+      - name: Lint & Tests
+        run: |
+          ruff check .
+          black --check .
+          pytest -q
+      - name: Quick eval gate
+        env:
+          DATABASE_URL: postgres://opsrag:changeme@localhost:5432/opsrag
+        run: |
+          python services/api/rag/evals/run_eval.py --quick --ci-threshold 0.05
+      - name: Build images
+        run: |
+          docker build -f docker/web.Dockerfile -t ghcr.io/${{ github.repository }}/opsrag-web:${{ github.sha }} .
+          docker build -f docker/worker.Dockerfile -t ghcr.io/${{ github.repository }}/opsrag-worker:${{ github.sha }} .

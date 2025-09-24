@@ -1,0 +1,16 @@
+Django>=5.0,<6.0
+djangorestframework
+psycopg[binary]
+celery
+pydantic
+numpy
+scikit-learn
+transformers
+torch
+pgvector
+python-dotenv
+uvicorn
+gunicorn
+ruff
+black
+pytest
