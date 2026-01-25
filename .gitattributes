@@ -1,0 +1,3 @@
+# Don't let infra dominate language stats
+infra/** linguist-vendored
+docker/** linguist-vendored
