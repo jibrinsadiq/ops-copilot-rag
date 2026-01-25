@@ -3,10 +3,10 @@ djangorestframework
 psycopg[binary]
 celery
 pydantic
-numpy
+numpy==1.26.4
 scikit-learn
-transformers
-torch
+transformers==4.44.2
+torch==2.1.0
 pgvector
 python-dotenv
 uvicorn
@@ -14,3 +14,7 @@ gunicorn
 ruff
 black
 pytest
+fastembed
+pypdf
+chardet
+sentence-transformers==2.7.0

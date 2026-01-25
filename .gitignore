@@ -1,0 +1,11 @@
+# secrets
+.env
+.env.*
+
+# runtime / generated
+storage/
+data/
+*.log
+__pycache__/
+*.pyc
+.DS_Store

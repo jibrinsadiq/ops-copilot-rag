@@ -1,0 +1,249 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Ops Copilot – Ask</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+</head>
+<body style="max-width:900px;margin:40px auto;font-family:system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
+  <h2>Ask Ops Copilot</h2>
+
+  <!-- ASK -->
+  <label for="q">Question</label><br>
+  <textarea id="q" rows="4" style="width:100%"></textarea><br><br>
+  <button id="askBtn">Ask</button>
+  <pre id="out" style="white-space:pre-wrap;background:#f6f8fa;padding:12px;border-radius:8px"></pre>
+
+  <hr>
+
+  <!-- UPLOAD + INLINE INGEST -->
+  <h3>Upload a doc (.txt/.md/.pdf)</h3>
+  <input type="file" id="f">
+  <button id="u">Upload & Ingest</button>
+  <pre id="uout" style="white-space:pre-wrap;background:#f6f8fa;padding:12px;border-radius:8px"></pre>
+
+  <hr>
+
+  <!-- ASYNC INGEST (Celery) with documents dropdown -->
+  <h3>Async Ingestion (Celery)</h3>
+
+  <div style="margin:10px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <label for="docSelect" style="margin-right:6px;">Document</label>
+    <select id="docSelect" style="min-width:320px;padding:8px;border:1px solid #d1d5db;border-radius:8px">
+      <option value="">Loading…</option>
+    </select>
+    <button id="refreshDocs">Refresh</button>
+  </div>
+
+  <div style="display:grid;grid-template-columns: 240px 1fr;gap:12px;align-items:center">
+    <label for="docId" style="margin:0">Document ID</label>
+    <input id="docId" type="text" placeholder="e.g. 12" style="padding:8px;border:1px solid #d1d5db;border-radius:8px">
+
+    <div></div>
+    <div>
+      <button id="startBtn">Start indexing</button>
+      <button id="pollBtn" style="margin-left:8px;">Poll once</button>
+      <button id="stopBtn" style="margin-left:8px;" disabled>Stop polling</button>
+      <span id="taskMeta" style="margin-left:10px;color:#6b7280;"></span>
+    </div>
+
+    <div></div>
+    <div style="width:100%;">
+      <div style="color:#6b7280;margin-bottom:6px">Progress</div>
+      <div style="background:#eef2f7;border-radius:999px;height:10px;overflow:hidden;">
+        <div id="bar" style="height:10px;width:0%;background:#2563eb;transition:width .25s ease;"></div>
+      </div>
+      <div id="statusText" style="color:#6b7280;margin-top:6px">idle</div>
+    </div>
+  </div>
+
+  <!-- Upload script -->
+  <script>
+    const uBtn = document.getElementById('u');
+    const uOut = document.getElementById('uout');
+    uBtn.onclick = async () => {
+      const fileEl = document.getElementById('f');
+      const f = fileEl.files[0];
+      if (!f) { uOut.textContent = "Pick a file"; return; }
+      uBtn.disabled = true;
+      uOut.textContent = "Uploading…";
+      try {
+        const fd = new FormData(); fd.append('file', f);
+        const res = await fetch('/api/ingest/upload', { method: 'POST', body: fd });
+        if (!res.ok) {
+          uOut.textContent = "Error: " + await res.text();
+        } else {
+          const data = await res.json();
+          uOut.textContent = `Uploaded and ingested inline.\nfilename=${data.filename}`;
+        }
+      } catch {
+        uOut.textContent = "Network error.";
+      } finally {
+        uBtn.disabled = false;
+      }
+    };
+  </script>
+
+  <!-- Ask script -->
+  <script>
+    const askBtn = document.getElementById('askBtn');
+    askBtn.onclick = async () => {
+      const out = document.getElementById('out');
+      const query = document.getElementById('q').value.trim();
+      if (!query) { out.textContent = "Enter a question."; return; }
+      askBtn.disabled = true;
+      out.textContent = "Sending…";
+      const t0 = performance.now();
+      try {
+        const res = await fetch('/api/ask/', {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ query })
+        });
+        const data = await res.json();
+        const cites = (data.citations||[]).map(c => `• ${c.doc_id}#${c.section} (p.${c.page})`).join('\n');
+        const snippets = (data.answers||[]).map(a => `• ${a.answer}`).join('\n');
+        out.textContent =
+`Answer:
+${data.answer}
+${snippets ? "\nExtractive snippets:\n" + snippets : ""}
+
+Citations:
+${cites}
+
+Latency: ${data.latency_ms} ms, Confidence: ${data.confidence}, Pipeline: ${data.pipeline}`;
+      } catch {
+        out.textContent = "Request failed.";
+      } finally {
+        askBtn.disabled = false;
+      }
+    };
+  </script>
+
+  <!-- Async ingest (Celery) + documents list -->
+  <script>
+    const startBtn = document.getElementById('startBtn');
+    const pollBtn  = document.getElementById('pollBtn');
+    const stopBtn  = document.getElementById('stopBtn');
+    const docIdEl  = document.getElementById('docId');
+    const bar      = document.getElementById('bar');
+    const statusEl = document.getElementById('statusText');
+    const metaEl   = document.getElementById('taskMeta');
+
+    const docSelect = document.getElementById('docSelect');
+    const refreshDocsBtn = document.getElementById('refreshDocs');
+
+    let pollTimer = null;
+    let docsCache = [];
+
+    function setProgress(embedded, total, label) {
+      const pct = total > 0 ? Math.round((embedded / total) * 100) : 0;
+      bar.style.width = pct + '%';
+      statusEl.textContent = `${label} · ${embedded}/${total} (${pct}%)`;
+    }
+
+    async function pollOnce(id) {
+      try {
+        const r = await fetch(`/api/ingest/status?document_id=${encodeURIComponent(id)}`);
+        if (!r.ok) throw new Error('bad status');
+        const st = await r.json();
+        const label = st.status || (st.total_chunks > 0 ? 'Embedding…' : 'Preparing…');
+        setProgress(st.embedded_chunks || 0, st.total_chunks || 0, label);
+        if (st.total_chunks > 0 && st.embedded_chunks >= st.total_chunks) {
+          clearInterval(pollTimer); pollTimer = null;
+          stopBtn.disabled = true;
+          statusEl.textContent = (label || 'Ready') + ' · complete';
+        }
+      } catch {
+        statusEl.textContent = 'Temporarily unavailable…';
+      }
+    }
+
+    async function loadDocuments() {
+      docSelect.innerHTML = `<option value="">Loading…</option>`;
+      try {
+        const r = await fetch('/api/documents/list');
+        const data = await r.json();
+        docsCache = data.documents || [];
+        if (!docsCache.length) {
+          docSelect.innerHTML = `<option value="">No documents found</option>`;
+          return;
+        }
+        docSelect.innerHTML = docsCache.map(d => {
+          const total = d.total_chunks || 0;
+          const emb = d.embedded_chunks || 0;
+          const status = d.status || (total ? (emb>=total ? 'READY' : 'EMBEDDING') : 'NEW');
+          return `<option value="${d.id}">
+            ${d.title} (id:${d.id}) · ${emb}/${total} · ${status}
+          </option>`;
+        }).join('');
+        // Select the most recent by default
+        docSelect.selectedIndex = 0;
+        onSelectDoc();
+      } catch {
+        docSelect.innerHTML = `<option value="">Load failed</option>`;
+      }
+    }
+
+    function onSelectDoc() {
+      const id = docSelect.value;
+      if (!id) return;
+      docIdEl.value = id;
+      // Display current cached progress immediately
+      const d = docsCache.find(x => String(x.id) === String(id));
+      if (d) {
+        const total = d.total_chunks || 0;
+        const emb = d.embedded_chunks || 0;
+        const status = d.status || (total ? (emb>=total ? 'READY' : 'EMBEDDING') : 'NEW');
+        setProgress(emb, total, status);
+      }
+    }
+
+    startBtn.onclick = async () => {
+      const id = docIdEl.value.trim();
+      if (!id) { statusEl.textContent = 'Enter a Document ID.'; return; }
+      startBtn.disabled = true;
+      statusEl.textContent = 'Starting…';
+      metaEl.textContent = '';
+      try {
+        const form = new FormData();
+        form.append('document_id', id);
+        const r = await fetch('/api/ingest/start/', { method: 'POST', body: form });
+        const data = await r.json();
+        if (!r.ok) {
+          statusEl.textContent = 'Failed to start.';
+          metaEl.textContent = (data && data.error) ? `Error: ${data.error}` : 'Unknown error';
+        } else {
+          statusEl.textContent = 'Running…';
+          metaEl.textContent = `task_id=${data.task_id}`;
+          stopBtn.disabled = false;
+          if (pollTimer) clearInterval(pollTimer);
+          pollTimer = setInterval(() => pollOnce(id), 2500);
+        }
+      } catch {
+        statusEl.textContent = 'Network error.';
+      } finally {
+        startBtn.disabled = false;
+      }
+    };
+
+    pollBtn.onclick = () => {
+      const id = docIdEl.value.trim();
+      if (!id) { statusEl.textContent = 'Enter a Document ID.'; return; }
+      pollOnce(id);
+    };
+
+    stopBtn.onclick = () => {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      stopBtn.disabled = true;
+      statusEl.textContent = 'Polling paused';
+    };
+
+    refreshDocsBtn.onclick = loadDocuments;
+    docSelect.onchange = onSelectDoc;
+
+    // initial load
+    loadDocuments();
+  </script>
+</body>
+</html>
